@@ -10,6 +10,7 @@ use Phil\RateLimitBundle\Application\Contract\KeyResolver;
 use Phil\RateLimitBundle\Application\Contract\Limiter;
 use Phil\RateLimitBundle\Application\KeyResolvers;
 use Phil\RateLimitBundle\Application\Limiters;
+use Phil\RateLimitBundle\Domain\StoreFailure;
 use Phil\RateLimitBundle\Infrastructure\Http\RateLimitCacheWarmer;
 use Phil\RateLimitBundle\Infrastructure\RateLimiter\AttributeLimiterFactory;
 use Phil\RateLimitBundle\Infrastructure\RateLimiter\AttributeLimits;
@@ -25,12 +26,17 @@ use Symfony\Component\DependencyInjection\Reference;
  * checked by `RateLimitCacheWarmer`, once the routes can be read.
  *
  * A limiter is any service tagged `phil_rate_limit.limiter` with a `name`, and optionally the `key` and `amount` its
- * rules take by default and `observe`, true for a limiter whose refusals are reported but not enforced. A key strategy is a service tagged `phil_rate_limit.key_resolver`, under its `strategy` or
- * its id; a service id a limiter or a form names as its key joins them when it implements `KeyResolver`.
+ * rules take by default, `observe`, true for a limiter whose refusals are reported but not enforced, and
+ * `on_store_failure`, `auto`, `deny` or `allow`. A key strategy is a service tagged `phil_rate_limit.key_resolver`, under
+ * its `strategy` or its id; a service id a limiter or a form names as its key joins them when it implements `KeyResolver`.
  *
  * Each limiter is also given to Symfony's `#[RateLimit]`: an `AttributeLimiterFactory` tagged `rate_limiter` with its
  * name, so that the attribute names it as it names a limiter of the framework's configuration. A limiter of the
  * framework's configuration of the same name fails the build.
+ *
+ * The memory of the abuse reports is dropped when the bundle's cache pool is not defined and the configuration names
+ * none for it: an application whose limiters all keep their state in a storage of their own still boots, and every
+ * report is then logged.
  */
 final class LimitersPass implements CompilerPassInterface
 {
@@ -42,6 +48,7 @@ final class LimitersPass implements CompilerPassInterface
         }
 
         $this->requireServices($container);
+        $this->forgetAbuseMemoryWithoutPool($container);
         [$limiters, $defaults] = $this->limiters($container);
 
         $container->getDefinition(Limiters::class)
@@ -55,6 +62,19 @@ final class LimitersPass implements CompilerPassInterface
         $container->getDefinition(RateLimitCacheWarmer::class)
             ->replaceArgument(3, $this->controllerClasses($container))
             ->replaceArgument(4, $this->attributeLimiters($container, array_keys($limiters)));
+    }
+
+    private function forgetAbuseMemoryWithoutPool(ContainerBuilder $container): void
+    {
+        if (!$container->hasDefinition(RateLimitServices::ABUSE_MEMORY)) {
+            return;
+        }
+
+        $pool = $container->getDefinition(RateLimitServices::ABUSE_MEMORY)->getArgument(0);
+
+        if ($pool instanceof Reference && !$container->has((string) $pool)) {
+            $container->removeDefinition(RateLimitServices::ABUSE_MEMORY);
+        }
     }
 
     /**
@@ -125,7 +145,7 @@ final class LimitersPass implements CompilerPassInterface
     /**
      * The tagged limiters, by name, and the key strategy and amount of each.
      *
-     * @return array{array<string, Reference>, array<string, array{key: string, amount: int, observe: bool}>}
+     * @return array{array<string, Reference>, array<string, array{key: string, amount: int, observe: bool, on_store_failure: string}>}
      */
     private function limiters(ContainerBuilder $container): array
     {
@@ -150,14 +170,15 @@ final class LimitersPass implements CompilerPassInterface
                 $key = $tag['key'] ?? 'ip';
                 $amount = $tag['amount'] ?? 1;
                 $observe = $tag['observe'] ?? false;
+                $storeFailure = $tag['on_store_failure'] ?? StoreFailure::Auto->value;
 
-                if (!\is_string($key) || !\is_int($amount) || $amount < 1 || !\is_bool($observe)) {
-                    throw new LogicException(\sprintf('The limiter "%s" takes a key strategy by name, an amount from one and observe as a boolean.', $name));
+                if (!\is_string($key) || !\is_int($amount) || $amount < 1 || !\is_bool($observe) || !\is_string($storeFailure) || !StoreFailure::tryFrom($storeFailure) instanceof StoreFailure) {
+                    throw new LogicException(\sprintf('The limiter "%s" takes a key strategy by name, an amount from one, observe as a boolean and on_store_failure as auto, deny or allow.', $name));
                 }
 
                 $this->requireImplementation($container, $id, Limiter::class);
                 $limiters[$name] = new Reference($id);
-                $defaults[$name] = ['key' => $key, 'amount' => $amount, 'observe' => $observe];
+                $defaults[$name] = ['key' => $key, 'amount' => $amount, 'observe' => $observe, 'on_store_failure' => $storeFailure];
             }
         }
 
@@ -167,7 +188,7 @@ final class LimitersPass implements CompilerPassInterface
     /**
      * The key strategies the form rules take, each form limited by a declared limiter.
      *
-     * @param array<string, array{key: string, amount: int, observe: bool}> $defaults
+     * @param array<string, array{key: string, amount: int, observe: bool, on_store_failure: string}> $defaults
      *
      * @return list<string>
      */
@@ -212,7 +233,7 @@ final class LimitersPass implements CompilerPassInterface
             }
 
             if (!$container->has($key)) {
-                throw new LogicException(\sprintf('The key strategy "%s" is neither ip, user, user_or_ip, ip_route nor a service.', $key));
+                throw new LogicException(\sprintf('The key strategy "%s" is neither ip, user, user_or_ip, ip_route, token nor a service.', $key));
             }
 
             $this->requireImplementation($container, $key, KeyResolver::class);

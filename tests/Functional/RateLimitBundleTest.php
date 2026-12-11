@@ -6,9 +6,12 @@ namespace Phil\RateLimitBundle\Tests\Functional;
 
 use LogicException;
 use Override;
+use Phil\RateLimitBundle\Application\AbuseReporter;
+use Phil\RateLimitBundle\Application\Event\AbuseDetected;
 use Phil\RateLimitBundle\PhilRateLimitBundle;
 use Phil\RateLimitBundle\Tests\Functional\App\RecordingSubscriber;
 use Phil\RateLimitBundle\Tests\Functional\App\TestKernel;
+use Phil\RateLimitBundle\Tests\Unit\Fixture\RecordingLogger;
 use PHPUnit\Framework\Attributes\CoversClass;
 use Psr\Cache\CacheItemPoolInterface;
 use Symfony\Bundle\FrameworkBundle\KernelBrowser;
@@ -70,6 +73,46 @@ final class RateLimitBundleTest extends WebTestCase
         self::assertSame('search', $events[0]->route);
         self::assertStringStartsWith('ip_route:', $events[0]->key);
         self::assertStringNotContainsString('203.0.113.7', $events[0]->key);
+    }
+
+    public function testAKeyRefusedTooOftenIsBannedBeforeTheFirewall(): void
+    {
+        self::ensureKernelShutdown();
+        $this->client = self::createClient(['environment' => 'ban']);
+        $this->client->disableReboot();
+
+        $pool = self::getContainer()->get('cache.limits');
+        self::assertInstanceOf(CacheItemPoolInterface::class, $pool);
+        $pool->clear();
+
+        foreach ([200, 200, 429, 429] as $status) {
+            $this->client->request('GET', '/search', server: ['REMOTE_ADDR' => '203.0.113.7']);
+            self::assertResponseStatusCodeSame($status);
+            self::assertLessThan(120, (int) $this->client->getResponse()->headers->get('Retry-After'), 'The limiter of the route answers, not the ban.');
+        }
+
+        $this->client->request('GET', '/watched', server: ['REMOTE_ADDR' => '203.0.113.7']);
+
+        self::assertResponseStatusCodeSame(429);
+        self::assertResponseHeaderSame('Retry-After', '7200');
+        self::assertResponseHeaderSame('Content-Type', 'application/problem+json');
+        self::assertResponseNotHasHeader('RateLimit-Policy');
+        self::assertCount(2, $this->subscriber()->events, 'The banned request reaches no limiter.');
+
+        $this->client->request('GET', '/watched', server: ['REMOTE_ADDR' => '198.51.100.2']);
+        self::assertResponseIsSuccessful();
+
+        self::assertEquals([
+            new AbuseDetected('rate_limit.refused', '203.0.113.0', 'search', ['limiter' => 'search', 'form' => null]),
+            new AbuseDetected('rate_limit.banned', '203.0.113.0', 'search', ['limiter' => 'penalty', 'seconds' => 7200]),
+            new AbuseDetected('rate_limit.refused', '203.0.113.0', 'search', ['limiter' => 'search', 'form' => null]),
+            new AbuseDetected('rate_limit.ban_refused', '203.0.113.0', 'watched', ['limiter' => 'penalty', 'retry_after' => 7200]),
+        ], $this->subscriber()->abuses);
+
+        $logger = self::getContainer()->get('logger');
+        self::assertInstanceOf(RecordingLogger::class, $logger);
+        $logged = array_values(array_filter($logger->records, static fn (array $record): bool => AbuseReporter::MESSAGE === $record[1]));
+        self::assertSame(['rate_limit.refused', 'rate_limit.banned', 'rate_limit.ban_refused'], array_map(static fn (array $record): mixed => $record[2]['kind'] ?? null, $logged), 'The second refusal of one client on one route is not logged again.');
     }
 
     public function testAnExplicitKeyIsHashedAndTheArgumentGetsTheLimit(): void

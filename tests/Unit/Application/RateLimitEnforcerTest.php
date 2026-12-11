@@ -4,23 +4,31 @@ declare(strict_types=1);
 
 namespace Phil\RateLimitBundle\Tests\Unit\Application;
 
+use Phil\RateLimitBundle\Application\AbuseReporter;
+use Phil\RateLimitBundle\Application\Banishment;
+use Phil\RateLimitBundle\Application\Event\AbuseDetected;
 use Phil\RateLimitBundle\Application\Event\RateLimitExceeded;
 use Phil\RateLimitBundle\Application\Event\RateLimitObserved;
 use Phil\RateLimitBundle\Application\Exception\TooManyRequests;
 use Phil\RateLimitBundle\Application\KeyResolvers;
 use Phil\RateLimitBundle\Application\Limiters;
 use Phil\RateLimitBundle\Application\RateLimitEnforcer;
+use Phil\RateLimitBundle\Application\RateLimitHeaders;
 use Phil\RateLimitBundle\Domain\Exception\UnknownLimiter;
 use Phil\RateLimitBundle\Domain\HeaderStyle;
 use Phil\RateLimitBundle\Domain\ValueObject\Decision;
 use Phil\RateLimitBundle\Domain\ValueObject\Rule;
+use Phil\RateLimitBundle\Infrastructure\Ban\CacheBanList;
 use Phil\RateLimitBundle\Tests\Unit\Fixture\Enforcers;
+use Phil\RateLimitBundle\Tests\Unit\Fixture\HeaderKey;
+use Phil\RateLimitBundle\Tests\Unit\Fixture\Locator;
 use Phil\RateLimitBundle\Tests\Unit\Fixture\RecordingEvents;
 use Phil\RateLimitBundle\Tests\Unit\Fixture\RecordingLogger;
 use Phil\RateLimitBundle\Tests\Unit\Fixture\ScriptedLimiter;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LogLevel;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Clock\MockClock;
 use Symfony\Component\Clock\Test\ClockSensitiveTrait;
 use Symfony\Component\HttpFoundation\Request;
@@ -284,6 +292,56 @@ final class RateLimitEnforcerTest extends TestCase
         $this->expectExceptionObject(UnknownLimiter::key('nope', ['header', 'account']));
 
         $enforcer->enforce($this->request(), [new Rule('api', key: 'nope')]);
+    }
+
+    public function testTheEnforcerPenalizesEachRefusal(): void
+    {
+        $penalty = new ScriptedLimiter(3);
+        $events = new RecordingEvents();
+        $keys = new KeyResolvers(new Locator(['header' => new HeaderKey()]), ['header']);
+        $limiters = new Limiters(new Locator(['api' => new ScriptedLimiter(1), 'penalty' => $penalty]), ['api' => ['key' => 'header', 'amount' => 1], 'penalty' => ['key' => 'header', 'amount' => 1]]);
+        $banishment = new Banishment($limiters, $keys, new CacheBanList(new ArrayAdapter(), new MockClock()), 'penalty', 3600, $events);
+        $enforcer = new RateLimitEnforcer($limiters, $keys, new RateLimitHeaders(HeaderStyle::Draft), $events, banishment: $banishment);
+
+        $enforcer->enforce($this->request(), [new Rule('api')]);
+        self::assertSame([], $penalty->calls, 'An accepted request is no penalty.');
+
+        try {
+            $enforcer->enforce($this->request(), [new Rule('api')]);
+            self::fail('The limiter refuses.');
+        } catch (TooManyRequests) {
+            self::assertSame([['alice', 1]], $penalty->calls);
+            self::assertInstanceOf(RateLimitExceeded::class, $events->events[0]);
+        }
+    }
+
+    public function testAnEnforcedRefusalIsReportedAsAbuseAndAnObservedOneIsNot(): void
+    {
+        $events = new RecordingEvents();
+        $keys = new KeyResolvers(new Locator(['header' => new HeaderKey()]), ['header']);
+        $limiters = new Limiters(new Locator(['api' => new ScriptedLimiter(1), 'watched' => new ScriptedLimiter(1)]), ['api' => ['key' => 'header', 'amount' => 1], 'watched' => ['key' => 'header', 'amount' => 1, 'observe' => true]]);
+        $enforcer = new RateLimitEnforcer($limiters, $keys, new RateLimitHeaders(HeaderStyle::Draft), abuse: new AbuseReporter(events: $events));
+        $request = $this->request();
+        $request->attributes->set('_route', 'search');
+
+        $enforcer->enforce($request, [new Rule('watched'), new Rule('api')], 'contact');
+        $enforcer->enforce($request, [new Rule('watched')], 'contact');
+        self::assertSame([], $events->events, 'An accepted request and an observed refusal are no abuse.');
+
+        try {
+            $enforcer->enforce($request, [new Rule('api')], 'contact');
+            self::fail('The limiter refuses.');
+        } catch (TooManyRequests) {
+            self::assertEquals([new AbuseDetected('rate_limit.refused', null, 'search', ['limiter' => 'api', 'form' => 'contact'])], $events->events);
+        }
+    }
+
+    public function testAKeyIsBoundedAsALimiterReceivesIt(): void
+    {
+        $long = str_repeat('a', RateLimitEnforcer::MAX_KEY_LENGTH + 1);
+
+        self::assertSame('sha256:'.hash('sha256', $long), RateLimitEnforcer::bounded($long));
+        self::assertSame(substr($long, 1), RateLimitEnforcer::bounded(substr($long, 1)));
     }
 
     private function request(string $account = 'alice'): Request

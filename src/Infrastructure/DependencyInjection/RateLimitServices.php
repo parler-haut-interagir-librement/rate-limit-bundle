@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Phil\RateLimitBundle\Infrastructure\DependencyInjection;
 
+use DateMalformedStringException;
 use DateTimeImmutable;
 use Phil\IpAnonymizer\Truncation;
 use Phil\RateLimit\RateLimitGuard;
+use Phil\RateLimitBundle\Application\AbuseReporter;
+use Phil\RateLimitBundle\Application\Banishment;
 use Phil\RateLimitBundle\Application\Contract\KeyResolver;
 use Phil\RateLimitBundle\Application\KeyResolvers;
 use Phil\RateLimitBundle\Application\Limiters;
@@ -15,17 +18,23 @@ use Phil\RateLimitBundle\Application\RateLimitHeaders;
 use Phil\RateLimitBundle\Application\RateLimitRules;
 use Phil\RateLimitBundle\Domain\Exception\InvalidRateLimit;
 use Phil\RateLimitBundle\Domain\HeaderStyle;
+use Phil\RateLimitBundle\Infrastructure\Abuse\CacheAbuseMemory;
+use Phil\RateLimitBundle\Infrastructure\Ban\CacheBanList;
 use Phil\RateLimitBundle\Infrastructure\Form\RateLimitTypeExtension;
+use Phil\RateLimitBundle\Infrastructure\Http\BanListener;
 use Phil\RateLimitBundle\Infrastructure\Http\RateLimitCacheWarmer;
 use Phil\RateLimitBundle\Infrastructure\Http\RateLimitListener;
 use Phil\RateLimitBundle\Infrastructure\Http\TooManyRequestsResponder;
 use Phil\RateLimitBundle\Infrastructure\IpAnonymizer\NetworkAddress;
+use Phil\RateLimitBundle\Infrastructure\IpAnonymizer\TruncatedClient;
 use Phil\RateLimitBundle\Infrastructure\Key\ClientIpKey;
 use Phil\RateLimitBundle\Infrastructure\Key\IpRouteKey;
+use Phil\RateLimitBundle\Infrastructure\Key\TokenKey;
 use Phil\RateLimitBundle\Infrastructure\Key\UserKey;
 use Phil\RateLimitBundle\Infrastructure\Key\UserOrIpKey;
 use Phil\RateLimitBundle\Infrastructure\RateLimiter\AttributeLimits;
 use Phil\RateLimitBundle\Infrastructure\RateLimiter\SymfonyLimiter;
+use Psr\Cache\CacheItemPoolInterface;
 use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\ContainerInterface;
@@ -46,7 +55,7 @@ use Throwable;
  * Every limiter's options are checked here, by building it once on a memory storage, so that a bad one fails the
  * container build; `LimitersPass` then checks that the storage, the lock factories and the key strategies exist.
  *
- * @phpstan-type LimiterConfig array{policy: string|null, service: string|null, limit: int|null, interval: string|null, rate: array{interval: string|null, amount: int}, anchor_at: string|null, limiters: list<string>, key: string, amount: int, cache_pool: string|null, storage: string|null, lock_factory: string|null, observe: bool}
+ * @phpstan-type LimiterConfig array{policy: string|null, service: string|null, limit: int|null, interval: string|null, rate: array{interval: string|null, amount: int}, anchor_at: string|null, limiters: list<string>, key: string, amount: int, cache_pool: string|null, storage: string|null, lock_factory: string|null, observe: bool, on_store_failure: string}
  * @phpstan-type Config array{
  *     secret: string,
  *     headers: string,
@@ -55,6 +64,8 @@ use Throwable;
  *     lock_factory: string|null,
  *     single_server: bool,
  *     network: array{enabled: bool, ipv4_prefix: int, ipv6_prefix: int},
+ *     ban: array{enabled: bool, penalty: string|null, duration: string, cache_pool: string|null},
+ *     abuse: array{enabled: bool, window: string, cache_pool: string|null, ipv4_prefix: int, ipv6_prefix: int},
  *     limiters: array<array-key, LimiterConfig>,
  *     forms: array<array-key, mixed>,
  * }
@@ -70,7 +81,7 @@ final class RateLimitServices
     /** The lock factory FrameworkBundle defines when `framework.lock` is enabled. */
     public const string DEFAULT_LOCK = 'lock.factory';
 
-    /** The tag of a limiter, with its `name` and, optionally, its default `key` and `amount` and `observe`. */
+    /** The tag of a limiter, with its `name` and, optionally, its default `key`, `amount`, `observe` and `on_store_failure`. */
     public const string LIMITER_TAG = 'phil_rate_limit.limiter';
 
     /** The tag Symfony's `#[RateLimit]` finds its limiters by, with their `name`. */
@@ -96,7 +107,21 @@ final class RateLimitServices
 
     public const string IP_ROUTE_KEY = 'phil_rate_limit.key.ip_route';
 
+    public const string TOKEN_KEY = 'phil_rate_limit.key.token';
+
     public const string NETWORK_ADDRESS = 'phil_rate_limit.network_address';
+
+    public const string BAN_LIST = 'phil_rate_limit.ban_list';
+
+    public const string ABUSE_CLIENT = 'phil_rate_limit.abuse.client';
+
+    public const string ABUSE_MEMORY = 'phil_rate_limit.abuse.memory';
+
+    /** The log channel of the reports of abuse, which an alert listens to. */
+    public const string ABUSE_CHANNEL = 'abuse';
+
+    /** The key strategies that read the signed-in user, which the firewall has not yet found when a ban is checked. */
+    private const array USER_STRATEGIES = ['user', 'user_or_ip'];
 
     /**
      * @param Config $config
@@ -111,6 +136,12 @@ final class RateLimitServices
             $required += self::limiter($container, (string) $name, $limiter, $config);
         }
 
+        $required += self::ban($container, $config);
+        $abusePool = self::abuse($container, $config);
+
+        if (null !== $abusePool) {
+            $required += [$abusePool => 'phil_rate_limit.abuse.cache_pool'];
+        }
         $forms = self::forms($config['forms']);
         $container->setParameter(self::REQUIRED_PARAMETER, $required);
         $container->setParameter(self::FORMS_PARAMETER, $forms);
@@ -125,6 +156,14 @@ final class RateLimitServices
             ->setArguments([new Reference(Limiters::class), new Reference(KeyResolvers::class), new Reference(RateLimitHeaders::class), new Reference('event_dispatcher', ContainerInterface::IGNORE_ON_INVALID_REFERENCE), new Reference('logger', ContainerInterface::IGNORE_ON_INVALID_REFERENCE)])
             ->addTag('monolog.logger', ['channel' => 'rate_limit'])
             ->setPublic(true);
+
+        if ($config['ban']['enabled']) {
+            $container->getDefinition(RateLimitEnforcer::class)->setArgument('$banishment', new Reference(Banishment::class));
+        }
+
+        if ($config['abuse']['enabled']) {
+            $container->getDefinition(RateLimitEnforcer::class)->setArgument('$abuse', new Reference(AbuseReporter::class));
+        }
 
         $container->register(AttributeLimits::class, AttributeLimits::class)
             ->setArguments([new Reference(RateLimitEnforcer::class), new Reference(KeyResolvers::class), new Reference('request_stack'), $config['secret']]);
@@ -148,7 +187,7 @@ final class RateLimitServices
     }
 
     /**
-     * The four key strategies of the bundle, and the network of the addresses with `phil/ip-anonymizer`.
+     * The five key strategies of the bundle, and the network of the addresses with `phil/ip-anonymizer`.
      *
      * @param Config $config
      */
@@ -180,6 +219,9 @@ final class RateLimitServices
         $container->register(self::IP_ROUTE_KEY, IpRouteKey::class)
             ->setArguments([new Reference(self::IP_KEY), $config['secret']])
             ->addTag(self::KEY_TAG, ['strategy' => 'ip_route']);
+        $container->register(self::TOKEN_KEY, TokenKey::class)
+            ->setArguments([$config['secret']])
+            ->addTag(self::KEY_TAG, ['strategy' => 'token']);
     }
 
     /**
@@ -254,9 +296,122 @@ final class RateLimitServices
 
         $container->register('phil_rate_limit.limiter.'.$name, SymfonyLimiter::class)
             ->setArguments([new Reference($factory), $window])
-            ->addTag(self::LIMITER_TAG, ['name' => $name, 'key' => $limiter['key'], 'amount' => $limiter['amount'], 'observe' => $limiter['observe']]);
+            ->addTag(self::LIMITER_TAG, ['name' => $name, 'key' => $limiter['key'], 'amount' => $limiter['amount'], 'observe' => $limiter['observe'], 'on_store_failure' => $limiter['on_store_failure']]);
 
         return $required;
+    }
+
+    /**
+     * The progressive ban, when it is enabled: the list of the bans in a cache pool, what fills it and what checks it
+     * before the firewall.
+     *
+     * @param Config $config
+     *
+     * @return array<string, string> the services it needs, by id, with what needs them
+     */
+    private static function ban(ContainerBuilder $container, array $config): array
+    {
+        $ban = $config['ban'];
+
+        if (!$ban['enabled']) {
+            return [];
+        }
+
+        $penalty = $ban['penalty'] ?? throw new InvalidConfigurationException('phil_rate_limit.ban.penalty: name the limiter that counts the refusals of a key.');
+        $strategy = ($config['limiters'][$penalty] ?? throw new InvalidConfigurationException(\sprintf('phil_rate_limit.ban.penalty: "%s" is not a limiter declared beside it.', $penalty)))['key'];
+
+        if (\in_array($strategy, self::USER_STRATEGIES, true)) {
+            throw new InvalidConfigurationException(\sprintf('phil_rate_limit.ban.penalty: the key "%s" of "%s" reads the signed-in user, whom the firewall has not found when a ban is checked; give the limiter the key ip, ip_route or a KeyResolver service.', $strategy, $penalty));
+        }
+
+        if (!interface_exists(CacheItemPoolInterface::class)) {
+            throw new InvalidConfigurationException('phil_rate_limit.ban needs psr/cache: install it, or turn the ban off.');
+        }
+
+        $badDuration = \sprintf('phil_rate_limit.ban.duration: "%s" is not a duration of a second or more.', $ban['duration']);
+
+        try {
+            $seconds = self::seconds($ban['duration']);
+        } catch (DateMalformedStringException $dateMalformedStringException) {
+            throw new InvalidConfigurationException($badDuration, 0, $dateMalformedStringException);
+        }
+
+        if ($seconds < 1) {
+            throw new InvalidConfigurationException($badDuration);
+        }
+
+        $pool = $ban['cache_pool'] ?? $config['cache_pool'];
+        RateLimitGuard::watch($container, $pool, 'phil_rate_limit.ban.cache_pool', $config['single_server']);
+
+        $container->register(self::BAN_LIST, CacheBanList::class)
+            ->setArguments([new Reference($pool)]);
+        $container->register(Banishment::class, Banishment::class)
+            ->setArguments([new Reference(Limiters::class), new Reference(KeyResolvers::class), new Reference(self::BAN_LIST), $penalty, $seconds, new Reference('event_dispatcher', ContainerInterface::IGNORE_ON_INVALID_REFERENCE), new Reference('logger', ContainerInterface::IGNORE_ON_INVALID_REFERENCE)])
+            ->addTag('monolog.logger', ['channel' => 'rate_limit']);
+
+        if ($config['abuse']['enabled']) {
+            $container->getDefinition(Banishment::class)->setArgument('$abuse', new Reference(AbuseReporter::class));
+        }
+
+        $container->register(BanListener::class, BanListener::class)
+            ->setArguments([new Reference(Banishment::class)])
+            ->addTag('kernel.event_listener', ['event' => 'kernel.request', 'method' => 'onKernelRequest', 'priority' => BanListener::PRIORITY]);
+
+        return [$pool => 'phil_rate_limit.ban (its cache pool)'];
+    }
+
+    /**
+     * The common channel of abuse, enabled by default: the reporter, the network of the client with
+     * `phil/ip-anonymizer`, and the memory of the reports logged lately in a cache pool with `psr/cache`. A pool the
+     * configuration names is required; the bundle's own, when it is not defined, leaves the reports without memory
+     * (`LimitersPass`).
+     *
+     * @param Config $config
+     *
+     * @return string|null the cache pool the configuration names for it, which must exist
+     */
+    private static function abuse(ContainerBuilder $container, array $config): ?string
+    {
+        $abuse = $config['abuse'];
+
+        if (!$abuse['enabled']) {
+            return null;
+        }
+
+        $badWindow = \sprintf('phil_rate_limit.abuse.window: "%s" is not a duration of a second or more.', $abuse['window']);
+
+        try {
+            $window = self::seconds($abuse['window']);
+        } catch (DateMalformedStringException $dateMalformedStringException) {
+            throw new InvalidConfigurationException($badWindow, 0, $dateMalformedStringException);
+        }
+
+        if ($window < 1) {
+            throw new InvalidConfigurationException($badWindow);
+        }
+
+        $client = null;
+
+        if (class_exists(Truncation::class)) {
+            $container->register(self::ABUSE_CLIENT, TruncatedClient::class)
+                ->setArguments([new Definition(Truncation::class, [$abuse['ipv4_prefix'], $abuse['ipv6_prefix']])]);
+            $client = new Reference(self::ABUSE_CLIENT);
+        }
+
+        $memory = null;
+
+        if (interface_exists(CacheItemPoolInterface::class)) {
+            $pool = $abuse['cache_pool'] ?? $config['cache_pool'];
+            $container->register(self::ABUSE_MEMORY, CacheAbuseMemory::class)
+                ->setArguments([new Reference($pool)]);
+            $memory = new Reference(self::ABUSE_MEMORY, ContainerInterface::IGNORE_ON_INVALID_REFERENCE);
+        }
+
+        $container->register(AbuseReporter::class, AbuseReporter::class)
+            ->setArguments([new Reference('logger', ContainerInterface::IGNORE_ON_INVALID_REFERENCE), new Reference('event_dispatcher', ContainerInterface::IGNORE_ON_INVALID_REFERENCE), $client, $memory, $window])
+            ->addTag('monolog.logger', ['channel' => self::ABUSE_CHANNEL]);
+
+        return $memory instanceof Reference ? $abuse['cache_pool'] : null;
     }
 
     /**
@@ -326,7 +481,9 @@ final class RateLimitServices
     }
 
     /**
-     * The seconds of an interval the factory accepted, counted from the epoch.
+     * The seconds of an interval counted from the epoch.
+     *
+     * @throws DateMalformedStringException when the text is no interval
      */
     private static function seconds(string $interval): int
     {

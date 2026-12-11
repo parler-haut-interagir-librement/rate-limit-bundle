@@ -1,8 +1,42 @@
 # Changelog
 
+[Français](CHANGELOG.fr.md)
+
 All notable changes to `phil/rate-limit-bundle` will be documented in this file.
 
 Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) principles.
+
+## 0.3.0-alpha - 2026-12-11
+
+### Added
+
+- The progressive ban, `ban` in the configuration: each refusal consumes on a penalty limiter for the request's key, and
+  the key it refuses is banned for `duration`, its requests answered 429 before the firewall with the seconds left as
+  `Retry-After`. A ban dispatches `KeyBanned` and logs a warning; a penalty limiter in observation only logs. The bans
+  live in a cache pool through the `BanList` port. Needs `psr/cache`.
+- `RateLimitEnforcer::bounded()`: a key as a limiter receives it, hashed past 200 bytes.
+- The common channel of abuse, `abuse` in the configuration and on by default: `AbuseReporter` dispatches
+  `AbuseDetected` for each report and logs it as a warning on the `abuse` channel, once per kind, client and route
+  each `window` (one minute), the client as its network with `phil/ip-anonymizer` (/24 and /48), never its address.
+  A refusal, a ban and each request a ban refuses report to it; other packages report through the service. The
+  reports logged lately live in a cache pool through the `AbuseMemory` port, the network comes from the
+  `ClientAnonymizer` port. phil/spam-protection-bundle, phil/standard-webhooks-bundle and
+  phil/identity-provider-bundle report to it too.
+- `on_store_failure` on each limiter: what it does when its storage fails — Redis or the database unreachable, a lock
+  that cannot be taken, any `RuntimeException` of the limiter. `auto`, the default, refuses a form's submission and a
+  request of an unsafe method (a payment, a sign-up) and lets a read through uncounted; `deny` refuses all, `allow`
+  lets all through. A refusal answers 429 with `Retry-After: 60` and no rate-limit header, a form shows its error. Each
+  failure dispatches `RateLimitStoreFailed` and logs an error naming the limiter, the route and the form.
+- The `token` key strategy: `token:` and the HMAC-SHA-256 of the bearer token of `Authorization`, under the bundle's
+  secret, its case kept; no key without a bearer token.
+
+### Changed
+
+- The network keys, `network` in the configuration, keep /24 in IPv4 and /48 in IPv6 by default instead of /32 and
+  /64: the defaults of `phil/ip-anonymizer`, and the networks a report of abuse names, so that a banned key is the
+  network the operator sees.
+- The alias of the `main` branch is `0.3.x-dev`, the minor version these changes open, so that the packages that
+  require 0.3 install beside the main branch.
 
 ## 0.2.1-alpha - 2026-12-01
 
