@@ -22,7 +22,7 @@
     "homepage": "https://ph-il.ca",
     "require": {
         "php": ">=8.5",
-        "phil/rate-limit": "^0.1@dev",
+        "phil/rate-limit": "^0.1.3@dev",
         "psr/clock": "^1.0",
         "psr/container": "^2.0",
         "psr/event-dispatcher": "^1.0",
@@ -56,6 +56,10 @@
         "symfony/translation-contracts": "^3.8",
         "symfony/twig-bundle": "^8.2",
         "twig/twig": "^3.31.1"
+    },
+    "conflict": {
+        "symfony/form": "<8.2.2",
+        "symfony/security-core": "<8.2.2"
     },
     "suggest": {
         "ext-intl": "For the normalization of the identifiers of the user keys at native speed; symfony/string uses its polyfill without it",
