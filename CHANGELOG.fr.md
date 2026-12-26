@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=3493fe49bdc60293453fee0d642c22fd3553f5f74fccaae766478ea5367dbde7 -->
+<!-- phil-dev source-sha256=cb9e5bb9f1d55e2bb2d6ad44f78f86f4f2e2fc31a6a03acb4ec16e84bd18d9a2 -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,36 @@
 Tous les changements notables de `phil/rate-limit-bundle` sont consignés dans ce fichier.
 
 Les mises à jour suivent les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.4.0-alpha - 2026-12-26
+
+### Modifié
+
+- **Rupture** : une requête refusée parce que le stockage de son limiteur est tombé reçoit la réponse `503 Service
+  Unavailable` avec `Retry-After: 60`, et non plus 429 : le client n'a rien fait de mal. `RateLimitEnforcer` lève
+  alors `RateLimitUnavailable`, une `ServiceUnavailableHttpException`, au lieu de `TooManyRequests` : du code qui
+  attrape celle-ci pour traiter une panne attrape les deux. Un formulaire reçoit sa propre erreur, « Ce formulaire ne
+  peut pas être reçu pour le moment. »
+- Un pool de cache qui tombe est un stockage qui tombe : les limiteurs comptent dans le `StrictCacheStorage` de
+  `phil/rate-limit`, pour que `on_store_failure` s'applique quand le serveur d'un pool de `symfony/cache` est en panne,
+  là où toutes les requêtes passaient. Les décomptes repartent de zéro une fois, à la mise à jour.
+- Le bannissement progressif suit la même règle : un refus qui ne peut pas être compté contre sa clé garde son 429, et
+  un bannissement qui ne peut pas être lu refuse la requête ou la laisse passer selon le `on_store_failure` du limiteur
+  de pénalité, là où l'exception atteignait le visiteur. `BanList` lève une `RuntimeException` quand elle ne peut pas
+  lire ou garder un bannissement.
+- La page d'un refus reçoit aussi `status`, 429 ou 503.
+- Demande `phil/rate-limit` 0.2.0-alpha.
+- Les dépendances de développement nomment `phil/bench`, qui exécute les bancs d'essai.
+
+### Corrigé
+
+- Un limiteur en observation laisse passer la requête quand son stockage tombe, comme il le fait pour tout refus.
+- Une exception HTTP lancée par un limiteur — le 400 d'une `Idempotency-Key` mal formée, un 413 — était prise pour une
+  panne de son stockage : un autre statut était répondu, et avec `on_store_failure: allow` la requête passait sans être
+  comptée. Elle arrive maintenant au client telle quelle, sauf si le limiteur est en observation.
+- Un pool de cache qui lève une exception sous les signalements d'abus ne change plus un refus en 500 : le refus garde son
+  429, ou son bannissement, et le signalement est journalisé. Les adaptateurs de `symfony/cache` journalisent leurs
+  pannes au lieu de les lever : ce sont d'autres pools qui étaient touchés.
 
 ## 0.3.3-alpha - 2026-12-22
 

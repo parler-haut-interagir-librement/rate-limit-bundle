@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=90b49391904b9e2c42a747192de1eb063973ab78dd79ac8145ea900927fa57f8 -->
+<!-- phil-dev source-sha256=8c111cd324e794c16c6474118921fac82964ccd2d541df32fd5daaf2499f6408 -->
 # Points d'extension
 
 Le paquet est en `0.x` : ses points d'extension ne sont stables qu'à partir de sa version 1.0. D'ici là, une version
@@ -14,7 +14,7 @@ refus sans les appliquer.
 
 | Méthode | Contrat |
 |---|---|
-| `consume(string $key, int $amount, Request $request): Decision` | Consomme et décide ; garde son état dans son stockage, jamais dans le service |
+| `consume(string $key, int $amount, Request $request): Decision` | Consomme et décide ; garde son état dans son stockage, jamais dans le service ; une exception HTTP qu'il lance est la réponse à une requête qu'il ne peut pas compter, toute autre `RuntimeException` une [panne de son stockage](configuration.md#quand-le-stockage-tombe) |
 
 ```yaml
 services:
@@ -52,8 +52,8 @@ automatiquement sont des stratégies sous leur identifiant ; une étiquette `phi
 
 | Méthode | Contrat |
 |---|---|
-| `secondsLeft(string $key): int` | Les secondes qui restent au bannissement de la clé, `0` quand elle n'est pas bannie |
-| `ban(string $key, int $seconds): void` | Bannit la clé à partir de maintenant, en remplaçant un bannissement en cours |
+| `secondsLeft(string $key): int` | Les secondes qui restent au bannissement de la clé, `0` quand elle n'est pas bannie ; une `RuntimeException` quand le bannissement ne peut pas être lu |
+| `ban(string $key, int $seconds): void` | Bannit la clé à partir de maintenant, en remplaçant un bannissement en cours ; une `RuntimeException` quand il ne peut pas être gardé |
 
 ### `ClientAnonymizer`
 
@@ -67,7 +67,8 @@ d'abus. Remplacer le service `phil_rate_limit.abuse.client` pour garder une autr
 ### `AbuseMemory`
 
 `Phil\RateLimitBundle\Application\Contract\AbuseMemory` — les signalements journalisés récemment. Remplacer le service
-`phil_rate_limit.abuse.memory` pour les garder ailleurs que dans un pool de cache.
+`phil_rate_limit.abuse.memory` pour les garder ailleurs que dans un pool de cache. Tant qu'il lève une exception, chaque
+signalement est journalisé.
 
 | Méthode | Contrat |
 |---|---|

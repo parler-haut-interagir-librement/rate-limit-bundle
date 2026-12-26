@@ -13,7 +13,7 @@ without enforcing them.
 
 | Method | Contract |
 |---|---|
-| `consume(string $key, int $amount, Request $request): Decision` | Consumes and decides; keeps its state in its storage, never in the service |
+| `consume(string $key, int $amount, Request $request): Decision` | Consumes and decides; keeps its state in its storage, never in the service; an HTTP exception it throws is the answer to a request it cannot count, any other `RuntimeException` a [failure of its storage](configuration.md#when-the-storage-fails) |
 
 ```yaml
 services:
@@ -50,8 +50,8 @@ service `phil_rate_limit.network_address`, or decorate `phil_rate_limit.key.ip`.
 
 | Method | Contract |
 |---|---|
-| `secondsLeft(string $key): int` | The seconds left on the key's ban, `0` when it is not banned |
-| `ban(string $key, int $seconds): void` | Bans the key from now, replacing a ban already running |
+| `secondsLeft(string $key): int` | The seconds left on the key's ban, `0` when it is not banned; a `RuntimeException` when the ban cannot be read |
+| `ban(string $key, int $seconds): void` | Bans the key from now, replacing a ban already running; a `RuntimeException` when it cannot be kept |
 
 ### `ClientAnonymizer`
 
@@ -65,7 +65,7 @@ abuse. Replace the service `phil_rate_limit.abuse.client` to keep another form o
 ### `AbuseMemory`
 
 `Phil\RateLimitBundle\Application\Contract\AbuseMemory` — the reports logged lately. Replace the service
-`phil_rate_limit.abuse.memory` to keep them elsewhere than in a cache pool.
+`phil_rate_limit.abuse.memory` to keep them elsewhere than in a cache pool. While it throws, every report is logged.
 
 | Method | Contract |
 |---|---|

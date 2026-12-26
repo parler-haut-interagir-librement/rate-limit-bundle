@@ -6,6 +6,34 @@ All notable changes to `phil/rate-limit-bundle` will be documented in this file.
 
 Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) principles.
 
+## 0.4.0-alpha - 2026-12-26
+
+### Changed
+
+- **Breaking**: a request refused because the storage of its limiter failed is answered `503 Service Unavailable` with
+  `Retry-After: 60`, where it was answered 429: the client did nothing wrong. `RateLimitEnforcer` then throws
+  `RateLimitUnavailable`, a `ServiceUnavailableHttpException`, instead of `TooManyRequests`: code that catches the latter
+  to handle an outage catches both. A form gets an error of its own, `This form cannot be received for now.`
+- A cache pool that fails is a storage that fails: the limiters count in the `StrictCacheStorage` of `phil/rate-limit`,
+  so that `on_store_failure` applies when the server of a pool of `symfony/cache` is down, where every request went
+  through. The counts start afresh once at the upgrade.
+- The progressive ban follows the same rule: a refusal that cannot be counted against its key keeps its 429, and a ban
+  that cannot be read refuses the request or lets it through as the penalty limiter's `on_store_failure` says, where the
+  exception reached the visitor. `BanList` throws a `RuntimeException` when it cannot read or keep a ban.
+- The page of a refusal also receives `status`, 429 or 503.
+- Requires `phil/rate-limit` 0.2.0-alpha.
+- The development requirements name `phil/bench`, which runs the benchmarks.
+
+### Fixed
+
+- A limiter in observation lets the request through when its storage fails, as it does for any refusal.
+- An HTTP exception thrown by a limiter — the 400 of a malformed `Idempotency-Key`, a 413 — was taken for a failure of its
+  storage: another status was answered, and with `on_store_failure: allow` the request went through uncounted. It now
+  reaches the client as it is, unless the limiter is in observation.
+- A cache pool that throws under the reports of abuse no longer turns a refusal into a 500: the refusal keeps its 429, or
+  its ban, and the report is logged. The adapters of `symfony/cache` log their failures instead of throwing them:
+  other pools were affected.
+
 ## 0.3.3-alpha - 2026-12-22
 
 ### Security
