@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=5493e93c9d66808fe128162dc10e645813e47ac9f08e0e401bd7bac76c6c215c -->
+<!-- phil-dev source-sha256=03fbbf1eb6f0431a9413a97b36e84363f6b264527c47a8fa3163d82f17b1c7c6 -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,13 @@
 Tous les changements notables de `phil/rate-limit-bundle` sont consignés dans ce fichier.
 
 Les mises à jour suivent les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.4.2-alpha - 2027-01-01
+
+### Corrigé
+
+- Un délai d'une seconde s'écrit « 1 seconde », et non « 1 secondes », dans les quatre messages et les deux langues.
+  L'erreur d'un formulaire donne le nombre de secondes pour son pluriel.
 
 ## 0.4.1-alpha - 2026-12-29
 
